@@ -13,12 +13,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 from collections import defaultdict
 from typing import List, Optional, Any, Tuple
 
 import binaryninja
-from binaryninja import Settings, BinaryView, FlowGraph, FlowGraphNode, InstructionTextToken, InstructionTextTokenType, LowLevelILInstruction, HighLevelILInstruction, MediumLevelILInstruction, DisassemblyTextLine, BranchType, log_error, ILRegister, SSARegister, PluginCommand, SSAVariable, show_plain_text_report, lowlevelil, mediumlevelil, Function, function
+from binaryninja import (
+    Settings,
+    BinaryView,
+    FlowGraph,
+    FlowGraphNode,
+    InstructionTextToken,
+    InstructionTextTokenType,
+    LowLevelILInstruction,
+    HighLevelILInstruction,
+    MediumLevelILInstruction,
+    DisassemblyTextLine,
+    BranchType,
+    log_error,
+    PluginCommand,
+    show_plain_text_report,
+    lowlevelil,
+    mediumlevelil,
+    variable,
+    Function,
+    function,
+)
 
 Settings().register_group("bnil-graph", "BNIL Graph")
 Settings().register_setting("bnil-graph.showCommon", """
@@ -52,28 +71,25 @@ Settings().register_setting("bnil-graph.showSSA", """
     """)
 
 def plugin_show_graph_report(bv: BinaryView, g: FlowGraph, name: str) -> None:
+    # Modern Binary Ninja exposes graph reports on BinaryView. Keep a legacy fallback.
+    if hasattr(bv, "show_graph_report"):
+        bv.show_graph_report(name, g)
+    else:
+        g.show(name)
 
-    try:
-        # 1.3.2086-dev
-        # also 2.1.2260 Personal
-        version = binaryninja.core_version()
-        if not version:
-            return
-        version_match = re.match(r"(\d+)\.(\d+)\.(\d+)([- ]\w+)?", version)
-        if not version_match:
-            return
-        major, minor, patch, _ = version_match.groups()
-        major = int(major)
-        minor = int(minor)
-        patch = int(patch)
 
-        if major == 1 and minor <= 3 and patch < 2086:
-            g.show(name)
-            return
-    except Exception:
-        pass
-
-    bv.show_graph_report(name, g)
+def il_sort_key(il: Any) -> Tuple[int, int, int, str]:
+    """Provide a stable sort key for IL objects that are not directly comparable."""
+    instr_index = getattr(il, "instr_index", None)
+    expr_index = getattr(il, "expr_index", None)
+    address = getattr(il, "address", None)
+    op_name = getattr(getattr(il, "operation", None), "name", "")
+    return (
+        int(instr_index) if instr_index is not None else -1,
+        int(expr_index) if expr_index is not None else -1,
+        int(address) if address is not None else -1,
+        op_name,
+    )
 
 
 def graph_il_insn(g: FlowGraph, head: FlowGraphNode, il: Any, label: Optional[str] = None) -> None:
@@ -164,7 +180,9 @@ def graph_il_insn(g: FlowGraph, head: FlowGraphNode, il: Any, label: Optional[st
 
             graph_il_insn(g, record, il.var, "var")
             graph_il_insn(g, record, il.version, "version")
-        elif isinstance(il, function.Variable):
+        elif isinstance(il, variable.Variable) or (
+            hasattr(function, "Variable") and isinstance(il, function.Variable)
+        ):
             tokens.append(
                 InstructionTextToken(InstructionTextTokenType.TextToken, "<Variable>")
             )
@@ -227,7 +245,7 @@ def graph_ils(bv: BinaryView, g: FlowGraph, head: FlowGraphNode, func: Function,
 
     for il_type in sorted(lookup):
         ils = lookup[il_type][addr]
-        for il in sorted(ils):
+        for il in sorted(ils, key=il_sort_key):
             graph_il(g, head, il_type, il)
 
 
@@ -274,8 +292,10 @@ def collect_ils(bv: BinaryView, func: Function) -> defaultdict[str, defaultdict[
                     lookup["HighLevelILSSA"][hil.address].append(hil)
 
     if show_mapped:
-        if llil is not None and llil.mapped_medium_level_il is not None:
+        mmlil = getattr(func, "mmlil_if_available", None)
+        if mmlil is None and llil is not None:
             mmlil = llil.mapped_medium_level_il
+        if mmlil is not None:
             for mmlil_block in mmlil:
                 for mil in mmlil_block:
                     lookup["MappedMediumLevelIL"][mil.address].append(mil)
@@ -308,9 +328,14 @@ def graph_bnil(bv: BinaryView, addr: int) -> None:
         return
     g = binaryninja.FlowGraph()
 
-    (tokens,) = [
-        tokens for tokens, insn_addr in function.instructions if insn_addr == addr
-    ]
+    tokens = None
+    for insn_tokens, insn_addr in function.instructions:
+        if insn_addr == addr:
+            tokens = insn_tokens
+            break
+    if tokens is None:
+        log_error("Found no instruction tokens at address {:#x}".format(addr))
+        return
 
     head = binaryninja.FlowGraphNode(g)
     head.lines = [tokens]
@@ -373,18 +398,18 @@ def match_condition(name: str, o: Any) -> List[str]:
     elif isinstance(o, int):
         match += ["if {} != {:#x}:".format(name, o)]
         match += ["    return False\n"]
-    elif isinstance(o, ILRegister):
+    elif isinstance(o, lowlevelil.ILRegister):
         match += ["if {}.name != '{}':".format(name, o.name)]
         match += ["    return False\n"]
 
-    elif isinstance(o, SSARegister):
+    elif isinstance(o, lowlevelil.SSARegister):
         match += ["if {}.reg.name != '{}':".format(name, o.reg.name)]
         match += ["    return False\n"]
 
         match += ["if {}.version != {}:".format(name, o.version)]
         match += ["    return False\n"]
 
-    elif isinstance(o, SSAVariable):
+    elif isinstance(o, mediumlevelil.SSAVariable):
         match += ["if {}.var.name != '{}':".format(name, o.var.name)]
         match += ["    return False\n"]
 
@@ -408,9 +433,9 @@ def match_bnil(bv: BinaryView, addr: int) -> None:
 
     report = ""
 
-    for ty in lookup.keys():
+    for ty in sorted(lookup.keys()):
         llil_insns = lookup[ty][addr]
-        for idx, insn in enumerate(sorted(llil_insns)):
+        for idx, insn in enumerate(sorted(llil_insns, key=il_sort_key)):
             f = "def match_{}_{:x}_{}(insn):\n".format(ty, addr, idx)
             cond = match_condition("insn", insn)
             f += "\n".join(["    " + x for x in cond])

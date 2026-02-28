@@ -6,7 +6,6 @@
       "ui"
    ],
    "api": [
-      "python2",
       "python3"
    ],
    "description": "A plugin to graph BNIL instruction trees",
@@ -25,6 +24,6 @@
       "Windows": "",
       "Linux": ""
    },
-   "version": "2.0.0",
+   "version": "2.0.1",
    "minimumbinaryninjaversion": 2096
 }
